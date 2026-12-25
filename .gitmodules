@@ -1,0 +1,4 @@
+[submodule "elio"]
+	path = elio
+	url = https://github.com/localtonet/elio
+	branch = main

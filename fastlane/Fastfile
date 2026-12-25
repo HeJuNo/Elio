@@ -1,0 +1,196 @@
+default_platform(:ios)
+
+TEAMID = ENV["TEAMID"]
+GH_PAT = ENV["GH_PAT"]
+GITHUB_WORKSPACE = ENV["GITHUB_WORKSPACE"]
+GITHUB_REPOSITORY_OWNER = ENV["GITHUB_REPOSITORY_OWNER"]
+
+APP_ID = "com.#{TEAMID}.elio"
+ELIO = "#{GITHUB_WORKSPACE}/elio"
+IPA = "#{GITHUB_WORKSPACE}/Elio.ipa"
+
+def api_key
+  app_store_connect_api_key(
+    key_id: ENV["FASTLANE_KEY_ID"],
+    issuer_id: ENV["FASTLANE_ISSUER_ID"],
+    key_content: ENV["FASTLANE_KEY"]
+  )
+end
+
+def git_auth
+  Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}")
+end
+
+platform :ios do
+  desc "Build Elio"
+  lane :build_elio do
+    setup_ci if ENV['CI']
+
+    key = api_key
+    build_number = latest_testflight_build_number(app_identifier: APP_ID, api_key: key) + 1
+
+    match(type: "appstore", git_basic_authorization: git_auth, app_identifier: [APP_ID])
+    profile = Actions.lane_context[SharedValues::MATCH_PROVISIONING_PROFILE_MAPPING][APP_ID]
+
+    identity = sh("security find-identity -v -p codesigning", log: false)[/"((?:Apple|iPhone) Distribution: [^"]+)"/, 1]
+    UI.user_error!("No distribution certificate in the keychain") unless identity
+
+    version = File.read("#{ELIO}/CHANGELOG.md")[/^## \[(\d+\.\d+\.\d+)\]/, 1]
+    UI.user_error!("No version found in elio/CHANGELOG.md") unless version
+
+    # Changed on the runner only; the Elio sources stay untouched.
+    # The iOS 27 SDK needs the scene manifest and at least iOS 15.
+    plist = "#{ELIO}/src/Elio.iOS/Info.plist"
+    {
+      "CFBundleIdentifier" => APP_ID,
+      "CFBundleShortVersionString" => version,
+      "CFBundleVersion" => build_number.to_s,
+      "MinimumOSVersion" => "15.0"
+    }.each { |name, value| sh("plutil", "-replace", name, "-string", value, plist) }
+    sh("plutil", "-replace", "UIApplicationSceneManifest", "-json", '{"UIApplicationSupportsMultipleScenes":false}', plist)
+
+    # A comma would end an MSBuild property, so it is written as %2C.
+    # ILLink warnings about Avalonia's own members must not stop the build.
+    sh(
+      "dotnet", "publish", "#{ELIO}/src/Elio.iOS", "-c", "Release", "-r", "ios-arm64",
+      "-p:Version=#{version}",
+      "-p:SupportedOSPlatformVersion=15.0",
+      "-p:ILLinkTreatWarningsAsErrors=false",
+      "-p:CodesignKey=#{identity.gsub(',', '%2C')}",
+      "-p:CodesignProvision=#{profile}",
+      "-o", "#{GITHUB_WORKSPACE}/publish"
+    )
+
+    built = Dir["#{GITHUB_WORKSPACE}/publish/*.ipa"].first
+    UI.user_error!("The build left no .ipa") unless built
+    FileUtils.cp(built, IPA)
+
+    copy_artifacts(target_path: "artifacts", artifacts: ["*.mobileprovision", "*.ipa"])
+  end
+
+  desc "Push to TestFlight"
+  lane :release do
+    upload_to_testflight(
+      api_key: api_key,
+      skip_submission: false,
+      ipa: IPA,
+      skip_waiting_for_build_processing: true,
+    )
+  end
+
+  desc "Provision Identifiers"
+  lane :identifiers do
+    setup_ci if ENV['CI']
+    api_key
+
+    Spaceship::ConnectAPI::BundleId.find(APP_ID) || Spaceship::ConnectAPI::BundleId.create(
+      name: "Elio",
+      identifier: APP_ID,
+      platform: "IOS"
+    )
+  end
+
+  desc "Provision Certificates"
+  lane :certs do
+    setup_ci if ENV['CI']
+    ENV["MATCH_READONLY"] = false.to_s
+    
+    api_key
+    
+    match(
+      type: "appstore",
+      force: false,
+      verbose: true,
+      git_basic_authorization: Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}"),
+      app_identifier: [APP_ID]
+    )
+  end
+
+  desc "Validate Secrets"
+  lane :validate_secrets do
+    setup_ci if ENV['CI']
+    ENV["MATCH_READONLY"] = true.to_s
+    
+    api_key
+    
+    def find_bundle_id(identifier)
+      bundle_id = Spaceship::ConnectAPI::BundleId.find(identifier)
+    end
+
+    find_bundle_id(APP_ID)
+
+    match(
+      type: "appstore",
+      git_basic_authorization: Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}"),
+      app_identifier: [],
+    )
+
+  end
+  
+  desc "Nuke Certs"
+  lane :nuke_certs do
+    setup_ci if ENV['CI']
+    ENV["MATCH_READONLY"] = false.to_s
+    
+    api_key
+    
+    match_nuke(
+      type: "appstore",
+      team_id: "#{TEAMID}",
+      skip_confirmation: true,
+      git_basic_authorization: Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}")
+    )
+  end
+
+  desc "Check Certificates and Trigger Workflow for Expired or Missing Certificates"
+  lane :check_and_renew_certificates do
+    setup_ci if ENV['CI']
+    ENV["MATCH_READONLY"] = false.to_s
+
+    # Authenticate using App Store Connect API Key
+    api_key = app_store_connect_api_key(
+      key_id: ENV["FASTLANE_KEY_ID"],
+      issuer_id: ENV["FASTLANE_ISSUER_ID"],
+      key_content: ENV["FASTLANE_KEY"] # Ensure valid key content
+    )
+
+    # Initialize flag to track if renewal of certificates is needed
+    new_certificate_needed = false
+
+    # Fetch all certificates
+    certificates = Spaceship::ConnectAPI::Certificate.all
+
+    # Filter for Distribution Certificates
+    distribution_certs = certificates.select { |cert| cert.certificate_type == "DISTRIBUTION" }
+
+    # Handle case where no distribution certificates are found
+    if distribution_certs.empty?
+      puts "No Distribution certificates found! Triggering action to create certificate."
+      new_certificate_needed = true
+    else
+      # Check for expiration
+      distribution_certs.each do |cert|
+        expiration_date = Time.parse(cert.expiration_date)
+
+        puts "Current Distribution Certificate: #{cert.id}, Expiration date: #{expiration_date}"
+
+        if expiration_date < Time.now
+          puts "Distribution Certificate #{cert.id} is expired! Triggering action to renew certificate."
+          new_certificate_needed = true
+        else
+          puts "Distribution certificate #{cert.id} is valid. No action required."
+        end
+      end
+    end
+
+    # Write result to new_certificate_needed.txt
+    file_path = File.expand_path('new_certificate_needed.txt')
+    File.write(file_path, new_certificate_needed ? 'true' : 'false')  
+
+    # Log the absolute path and contents of the new_certificate_needed.txt file
+    puts ""
+    puts "Absolute path of new_certificate_needed.txt: #{file_path}"
+    new_certificate_needed_content = File.read(file_path)
+    puts "Certificate creation or renewal needed: #{new_certificate_needed_content}"
+  end
+end
